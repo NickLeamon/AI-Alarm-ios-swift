@@ -26,7 +26,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, AVAudioPlayerDelegate, UN
         UNUserNotificationCenter.current().delegate = self
         notificationScheduler.requestAuthorization()
         notificationScheduler.registerNotificationCategories()
-        window?.tintColor = UIColor.red
+        ThemeManager.shared.applyGlobalTheme(to: window)
         
         return true
     }

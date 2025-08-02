@@ -112,7 +112,7 @@ class AlarmAddEditViewController: UIViewController, UITableViewDelegate, UITable
                 style: UITableViewCellStyle.default, reuseIdentifier: Identifier.settingIdentifier)
             cell.textLabel?.text = "Delete Alarm"
             cell.textLabel?.textAlignment = .center
-            cell.textLabel?.textColor = UIColor.red
+            cell.textLabel?.textColor = UIColor.destructiveColor
         }
         return cell
     }
