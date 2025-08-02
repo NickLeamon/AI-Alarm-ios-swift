@@ -1,0 +1,157 @@
+Below is a systems-level architecture and implementation plan, pulling in best-practices from Apple docs, community guidance, and proven design patterns. Each section cites relevant sources.
+
+---
+
+## 1. High-Level Module Breakdown
+
+1. **UI Layer**
+
+   * **AlarmAddEditViewController**: UITableView-based editor (rows: Repeat, Label, Voice, Prompt, Snooze)
+   * **VoiceSelectionViewController**: Flat list of voices, locked/unlocked handling
+   * **PromptEditViewController**: Rich-text editor + Generate/Play controls
+
+2. **Domain Layer**
+
+   * **AlarmManager**: Coordinates alarm scheduling & prefetch tasks
+   * **IAPManager**: Handles subscription status and purchase flow
+   * **ThemeManager**: Central source for colors (e.g. `UIColor.secondaryColor`) and Dark Mode configuration
+
+3. **Data Layer**
+
+   * **APIClient**: REST client for Grok (chat completions) & Speechify (voices / TTS)
+   * **StorageManager**: Manages `Alarm` persistence (`Codable` + UserDefaults) and audio file I/O
+   * **BackgroundTaskScheduler**: Wraps `BGTaskScheduler` for prefetch triggers
+
+4. **Utilities**
+
+   * **AudioPrefetcher**: Orchestrates text-to-speech generation and file write
+   * **CleanupService**: Periodically deletes audio files older than N days
+
+---
+
+## 2. Background Prefetch Scheduling
+
+* **BGTaskScheduler with `earliestBeginDate`**
+  We’ll register a `BGProcessingTaskRequest` for each alarm at **alarmTime − 60 seconds**. iOS uses `earliestBeginDate` as a hint for when to launch; while it’s not millisecond-precise, it reliably runs within minutes of the target time when the app is in the background with proper capabilities enabled ([Stack Overflow][1]).
+* **Task Registration**
+
+  ```swift
+  let request = BGProcessingTaskRequest(identifier: "com.app.alarm.prefetch.\(alarm.uuid)")
+  request.earliestBeginDate = alarm.date.addingTimeInterval(-60)
+  request.requiresNetworkConnectivity = true
+  BGTaskScheduler.shared.submit(request)
+  ```
+* **Execution Handler**
+  In `AppDelegate`/SceneDelegate:
+
+  ```swift
+  BGTaskScheduler.shared.register(forTaskWithIdentifier: "com.app.alarm.prefetch", using: nil) { task in
+      AlarmAudioPreFetcher.shared.handle(task: task as! BGProcessingTask)
+  }
+  ```
+* **Fallback**: If the prefetch fails or never runs (e.g. the device is locked/network unavailable), the system should still fire the default notification sound.
+
+---
+
+## 3. Audio Generation & Storage
+
+1. **Fetch & Generate**
+
+   * **Grok**: POST `/v1/chat/completions` with model `grok-4`, `messages`, `max_tokens`, `temperature`.
+   * **Speechify TTS**: POST `/v1/audio/speech` with `{ voice_id, input, options }` → binary MP3.
+2. **File I/O**
+
+   * Save to `Library/Sounds/{alarm.uuid}.mp3`.
+   * Custom notification sounds must live in **Library/Sounds** to be recognized by `UNNotificationSound` ([Apple Developer][2]).
+3. **CleanupService**
+
+   * On each app launch (or via a BGAppRefreshTask), scan `Library/Sounds`, read file attributes, and delete files older than 7 days (or beyond the N most recent) using `FileManager` APIs ([Stack Overflow][3]).
+
+---
+
+## 4. Purchase & Subscription Gating
+
+* **IAPManager**
+
+  * Use StoreKit to fetch subscription products, process purchases, and maintain an `isSubscribed` flag.
+  * On **locked voice tap**, push a **PurchasingViewController**; on completion, refresh `VoiceSelectionViewController` to re-enable unlocked voices ([Apple Developer][4]).
+* **Receipt Validation**
+
+  * Use the App Store receipt (no need to cache it) and verify on launch to update local subscription status, so gating logic is consistent across app runs ([Reddit][5]).
+
+---
+
+## 5. Theming & Dark Mode
+
+1. **Centralized Color**
+
+   ```swift
+   extension UIColor {
+     static let secondaryColor = UIColor(red: 79/255, green: 70/255, blue: 229/255, alpha: 1)
+   }
+   ```
+2. **Global Tint**
+
+   * In `AppDelegate`:
+
+     ```swift
+     window?.tintColor = .secondaryColor
+     ```
+3. **Dark Mode Audit**
+
+   * Ensure all custom views and controls use **dynamic system colors** or `UIColor { traitCollection in … }` to automatically adapt ([Medium][6]).
+   * Remove any hard-coded light/dark colors; rely on semantic colors (`label`, `systemBackground`, etc.) and override via `traitCollectionDidChange`.
+
+---
+
+## 6. Config & Environment
+
+* **Environment Variables in Xcode**
+
+  * Add API keys/tokens to the **Scheme’s** “Environment Variables” section (Xcode passes these into `ProcessInfo.processInfo.environment`) ([Apple Developer][7]).
+  * Wrap access in a `ConfigManager` to centralize reads:
+
+    ```swift
+    let grokKey = ProcessInfo.processInfo.environment["GROK_API_KEY"] ?? ""
+    let speechifyToken = ProcessInfo.processInfo.environment["SPEECHIFY_TOKEN"] ?? ""
+    ```
+
+---
+
+## 7. Architectural Pattern
+
+* **MVVM + Clean Architecture**
+
+  * Each screen (ViewController) binds to a ViewModel that exposes states & actions.
+  * Business logic lives in use-case/interactor classes (e.g. `GeneratePromptUseCase`, `FetchVoicesUseCase`).
+  * Persistence & network calls encapsulated in repository classes (e.g. `AlarmRepository`, `VoiceRepository`).
+  * Dependency injection via a simple **DIContainer** at app startup ([Medium][8]).
+
+---
+
+### Sequence of Alarm Firing
+
+1. **User schedules alarm** → `AlarmManager.schedule(alarm)`
+2. **AlarmManager**:
+
+   * Registers BGProcessingTask for prefetch
+   * Calls `NotificationScheduler.setNotification(...)` to schedule actual local notification
+3. **T−60s**: iOS wakes the BGProcessingTask → `AlarmAudioPreFetcher.handle(...)`
+4. **Prefetcher**: Calls Grok → gets text → calls Speechify → downloads MP3 → writes to `Library/Sounds/uuid.mp3`
+5. **At alarm time**:
+
+   * Notification fires with sound `uuid.mp3` (if present)
+   * Fallback to default tone if file missing
+
+---
+
+This design ensures a **modular**, **testable**, and **scalable** system that meets all your stated requirements while leveraging iOS’s background capabilities, robust theming, and subscription flows. Let me know if you’d like more detail on any component or a UML-style diagram!
+
+[1]: https://stackoverflow.com/questions/67870204/how-to-use-background-refresh-at-specific-time-of-a-day-in-ios?utm_source=chatgpt.com "How to use background refresh at specific Time of a day in ..."
+[2]: https://developer.apple.com/documentation/uikit/using-background-tasks-to-update-your-app?utm_source=chatgpt.com "Using background tasks to update your app"
+[3]: https://stackoverflow.com/questions/10128713/ios-how-to-selectively-delete-files-older-than-a-month-in-documents-directory?utm_source=chatgpt.com "iOS - How to selectively delete files older than a month in ..."
+[4]: https://developer.apple.com/design/human-interface-guidelines/in-app-purchase?utm_source=chatgpt.com "In-app purchase | Apple Developer Documentation"
+[5]: https://www.reddit.com/r/swift/comments/11jujq6/what_is_the_best_way_to_implement_inapp_purchases/?utm_source=chatgpt.com "What is the best way to implement in-app purchases ..."
+[6]: https://medium.com/icommunity/implementing-dark-mode-in-uikit-a-comprehensive-guide-a96919f9873e?utm_source=chatgpt.com "Implementing Dark Mode in UIKit: A Comprehensive Guide"
+[7]: https://developer.apple.com/documentation/xcode/customizing-the-build-schemes-for-a-project?utm_source=chatgpt.com "Customizing the build schemes for a project"
+[8]: https://medium.com/%40krishnaprakashn/building-an-ios-app-with-mvvm-and-clean-architecture-a-practical-guide-16c0fd74ca44?utm_source=chatgpt.com "Building an iOS App with MVVM and Clean Architecture"
